@@ -3,6 +3,7 @@ from datetime import date
 
 import pandas as pd
 import streamlit as st
+import plotly.express as px
 
 from grind_data import load_sales, load_stores, open_days
 
@@ -93,6 +94,17 @@ def pattern_table(df, start, end, measure, group, name_map):
     order = [g for g in order if g in avg.index]       # keep only groups that exist
     return (avg.reindex(order).rename(columns=name_map),
             days.reindex(order).rename(columns=name_map), order)
+
+def rain_table(df, start, end, measure, threshold, name_map):
+    """Average per open day on dry vs rainy days, one row per store, plus the day counts."""
+    p = open_days(df)    # open days with recorded sales only
+    p = p[(p["date"] >= start) & (p["date"] <= end) & p[measure].notna()].copy()
+    p["day_type"] = p["precip_mm"].ge(threshold).map({True: "Rainy days", False: "Dry days"})
+    cols = ["Dry days", "Rainy days"]
+    avg = p.pivot_table(index="store_id", columns="day_type", values=measure, aggfunc="mean")
+    days = p.pivot_table(index="store_id", columns="day_type", values=measure, aggfunc="count")
+    return (avg.reindex(columns=cols).rename(index=name_map),
+            days.reindex(columns=cols).rename(index=name_map))
 
 sales = get_sales()
 stores = get_stores()
@@ -197,6 +209,57 @@ with tabs[2]:
             st.dataframe(days.fillna(0).astype(int))
             st.caption("Bars based on only a few days are less reliable.")
 
-for tab in tabs[3:]:
+with tabs[3]:
+    st.subheader("How much does the weather matter?")
+    st.caption("Use the Measure menu in the sidebar to switch between customers, total sales "
+               "and coffee, ice-cream or food sales.")
+    per_day = f"{measure_label} per open day"
+
+    # ----- Temperature scatter -----
+    pts = open_days(view)
+    pts = pts[(pts["date"] >= start) & (pts["date"] <= end)
+              & pts["temp_high_c"].notna() & pts[measure].notna()]
+    pts = pd.DataFrame({"Store": pts["store_id"].map(store_names),
+                        "Daily high temperature (°C)": pts["temp_high_c"],
+                        per_day: pts[measure]})
+
+    st.subheader(f"{per_day} against the day's high temperature")
+    if len(pts) < 10:
+        st.info("Not enough open days with a recorded temperature in this date range.")
+    else:
+        fig = px.scatter(pts, x="Daily high temperature (°C)", y=per_day,
+                         color="Store", trendline="lowess")
+        fig.update_traces(marker=dict(size=5, opacity=0.35), selector=dict(mode="markers"))
+        fig.update_traces(line=dict(width=4), selector=dict(mode="lines"))
+        fig.update_layout(legend_title_text="Store")
+        st.plotly_chart(fig, width="stretch")
+        st.caption("Each dot is one open day and each line is that store's typical response; "
+                   "a line that rises to the right means the store sells more on warmer days.")
+
+    # ----- Rainy vs dry -----
+    st.subheader("Rainy days compared with dry days")
+    threshold = st.slider("Count a day as rainy when precipitation is at least (mm)",
+                          min_value=0.1, max_value=20.0, value=1.0, step=0.1)
+    avg, days = rain_table(view, start, end, measure, threshold, store_names)
+
+    if avg.dropna(how="all").empty:
+        st.info("No open days with recorded sales in this date range.")
+    else:
+        st.bar_chart(avg, x_label="Store", y_label=f"Average {per_day.lower()}", stack=False)
+        st.caption(f"Each pair of bars compares the average open day with at least {threshold:.1f} mm "
+                   "of rain or snow against the average open day with less. Weather is the same "
+                   "for every store on a given day.")
+        with st.expander("How big is the difference, and how many days sit behind each bar?"):
+            diff = ((avg["Rainy days"] / avg["Dry days"] - 1) * 100).round(1)
+            st.dataframe(pd.DataFrame({
+                "Rainy vs dry (%)": diff,
+                "Dry days counted": days["Dry days"].fillna(0).astype(int),
+                "Rainy days counted": days["Rainy days"].fillna(0).astype(int)}))
+            st.caption("These are raw averages. They don't adjust for season or day of the week, "
+                       "so a rainy summer day is compared with the average dry day in your whole "
+                       "date range. Treat small differences with caution, especially when few "
+                       "rainy days are counted.")
+
+for tab in tabs[4:]:
     with tab:
         st.info("This page is coming next.")
