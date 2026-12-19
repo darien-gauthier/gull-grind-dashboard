@@ -106,6 +106,46 @@ def rain_table(df, start, end, measure, threshold, name_map):
     return (avg.reindex(columns=cols).rename(index=name_map),
             days.reindex(columns=cols).rename(index=name_map))
 
+EFFICIENCY_VIEWS = {
+    "Sales per customer ($)": ("total_sales", "customers", "Sales per customer ($)"),
+    "Customers per staff hour": ("customers", "staff_hours", "Customers per staff hour"),
+}
+
+
+def efficiency_table(df, start, end, view_name, freq, name_map):
+    """Ratio of totals per period (sales / customers, or customers / staff hours), one column per store."""
+    num_col, den_col, _ = EFFICIENCY_VIEWS[view_name]
+    # open days with recorded sales only: closed days and the 8 missing days never enter a ratio
+    p = df[(df["date"] >= start) & (df["date"] <= end) & df["is_open"] & df["customers"].notna()]
+    if p.empty:
+        return pd.DataFrame()
+    num = p.pivot(index="date", columns="store_id", values=num_col).resample(freq).sum(min_count=1)
+    den = p.pivot(index="date", columns="store_id", values=den_col).resample(freq).sum(min_count=1)
+    return (num / den).rename(columns=name_map)
+
+
+def promo_lift(df, start, end, measure, name_map):
+    """Promo-day average vs the average of ordinary days on the SAME weekday, per store."""
+    p = open_days(df)
+    p = p[(p["date"] >= start) & (p["date"] <= end) & p[measure].notna()]
+    # average ordinary (non-promo) open day for each store and weekday
+    ordinary = (p[p["promo"] == 0].groupby(["store_id", "weekday"])[measure].mean()
+                .rename("ordinary_avg"))
+    # attach that benchmark to every promo day with the same store and weekday
+    promo = p[p["promo"] == 1].join(ordinary, on=["store_id", "weekday"]).dropna(subset=["ordinary_avg"])
+    if promo.empty:
+        return pd.DataFrame()
+    g = promo.groupby("store_id").agg(promo_total=(measure, "sum"),
+                                       benchmark_total=("ordinary_avg", "sum"),
+                                       promo_days=(measure, "count"))
+    out = pd.DataFrame({
+        "Change on promotion days (%)": (g["promo_total"] / g["benchmark_total"] - 1) * 100,
+        "Average on promotion days": g["promo_total"] / g["promo_days"],
+        "Average on ordinary days (same weekdays)": g["benchmark_total"] / g["promo_days"],
+        "Promotion days counted": g["promo_days"],
+    })
+    return out.rename(index=name_map)
+
 sales = get_sales()
 stores = get_stores()
 store_names = dict(zip(stores["store_id"], stores["store_name"]))
@@ -245,7 +285,7 @@ with tabs[3]:
     if avg.dropna(how="all").empty:
         st.info("No open days with recorded sales in this date range.")
     else:
-        st.bar_chart(avg, x_label="Store", y_label=f"Average {per_day.lower()}", stack=False)
+        st.bar_chart(avg, x_label="Store", y_label="Average per open day", stack=False)
         st.caption(f"Each pair of bars compares the average open day with at least {threshold:.1f} mm "
                    "of rain or snow against the average open day with less. Weather is the same "
                    "for every store on a given day.")
@@ -260,6 +300,49 @@ with tabs[3]:
                        "date range. Treat small differences with caution, especially when few "
                        "rainy days are counted.")
 
-for tab in tabs[4:]:
+with tabs[4]:
+    st.subheader("Are we running efficiently?")
+
+    # ----- Efficiency over time -----
+    e_view = st.radio("Show", list(EFFICIENCY_VIEWS), horizontal=True, key="eff_view")
+    e_level = st.radio("Averaged by", ["Weekly", "Monthly"], horizontal=True, key="eff_level")
+    e_freq, e_unit = FREQUENCIES[e_level]
+    y_name = EFFICIENCY_VIEWS[e_view][2]
+
+    eff = efficiency_table(view, start, end, e_view, e_freq, store_names)
+    st.subheader(f"{y_name}, by {e_unit}, for each store")
+    if eff.empty:
+        st.info("No open days with recorded sales in this date range for the stores you chose.")
+    else:
+        st.line_chart(eff, x_label=f"{e_unit.capitalize()} (date)", y_label=y_name)
+        if e_view == "Sales per customer ($)":
+            st.caption("Each line shows what the average customer spends; a higher line means "
+                       "more spent per visit. Closed days are left out.")
+        else:
+            st.caption("Each line shows how many customers one paid staff hour serves; a higher "
+                       "line means busier staff. Staff hours have a floor of about 16 a day, so "
+                       "this rises and falls mostly with how busy the day is. Compare each store "
+                       "with its own history, not with other stores.")
+
+    # ----- Promotion days vs ordinary days -----
+    st.subheader("Do promotion days pay off?")
+    lift = promo_lift(view, start, end, measure, store_names)
+    if lift.empty:
+        st.info("No promotion days with recorded sales in this date range for the stores you chose.")
+    else:
+        st.subheader(f"Change in {measure_label.lower()} on promotion days")
+        st.bar_chart(lift[["Change on promotion days (%)"]], x_label="Store",
+                     y_label="Change vs ordinary days (%)")
+        st.caption("Each bar compares promotion days with ordinary days on the same weekday; "
+                   "a bar above zero means promotion days did better. Choose 'Total sales ($)' "
+                   "in the sidebar to judge whether the 10% coffee discount pays for itself.")
+        with st.expander("Show the averages and the number of promotion days"):
+            st.dataframe(lift.round(1))
+            st.caption("These are raw comparisons. They don't adjust for season, weather or "
+                       "holidays, and promotions may not have been run on randomly chosen days, "
+                       "so treat them as a guide, not proof. Stores with few promotion days "
+                       "are less reliable.")
+
+for tab in tabs[5:]:
     with tab:
         st.info("This page is coming next.")
