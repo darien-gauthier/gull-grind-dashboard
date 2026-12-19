@@ -4,8 +4,8 @@ from datetime import date
 import pandas as pd
 import streamlit as st
 import plotly.express as px
-
-from grind_data import load_sales, load_stores, open_days
+from forecast import build_training_data, fit_models, make_forecast, typical_weather
+from grind_data import load_sales, load_stores, open_days, load_calendar
 
 st.set_page_config(page_title="Gull & Grind Sales Dashboard", layout="wide")
 
@@ -145,6 +145,31 @@ def promo_lift(df, start, end, measure, name_map):
         "Promotion days counted": g["promo_days"],
     })
     return out.rename(index=name_map)
+
+@st.cache_resource
+def get_models():
+    """Fit the per-store regressions once and keep them for the whole session."""
+    df = load_sales()
+    return fit_models(build_training_data(df)), typical_weather(df)
+
+
+@st.cache_data
+def get_calendar():
+    return load_calendar().sort_values(["date", "store_id"]).reset_index(drop=True)
+
+
+@st.cache_data
+def run_forecast(temp_offset, rain_multiplier):
+    """2026 daily forecast for every store under one weather scenario."""
+    models, weather = get_models()
+    out = make_forecast(models, get_calendar(), weather,
+                        temp_offset=temp_offset, rain_multiplier=rain_multiplier)
+    return out[["date", "store_id", "forecast_total_sales"]]
+
+
+def week_start(dates):
+    """Monday of each date's week (weeks run Monday to Sunday, as in the scoring)."""
+    return dates - pd.to_timedelta(dates.dt.dayofweek, unit="D")
 
 sales = get_sales()
 stores = get_stores()
@@ -343,6 +368,79 @@ with tabs[4]:
                        "so treat them as a guide, not proof. Stores with few promotion days "
                        "are less reliable.")
 
-for tab in tabs[5:]:
+with tabs[5]:
+    st.subheader("What should we expect in 2026?")
+    models, _ = get_models()
+
+    # ----- Weather what-if (applies to the whole year) -----
+    c1, c2 = st.columns(2)
+    temp_offset = c1.slider("Warmer or cooler than a typical year, all year (°C)",
+                            min_value=-5.0, max_value=5.0, value=0.0, step=0.5)
+    rain_pct = c2.slider("Rain and snow compared with a typical year (%)",
+                         min_value=50, max_value=200, value=100, step=10)
+    scenario = run_forecast(temp_offset, rain_pct / 100)
+    typical = run_forecast(0.0, 1.0)
+
+    sc = scenario[scenario["store_id"].isin(chosen)]
+    ty = typical[typical["store_id"].isin(chosen)]
+    act25 = sales[(sales["year"] == 2025) & sales["store_id"].isin(chosen)]
+
+    m1, m2, m3 = st.columns(3)
+    m1.metric("2026 forecast, stores chosen", f"${sc['forecast_total_sales'].sum():,.0f}",
+              delta_text(sc["forecast_total_sales"].sum(), act25["total_sales"].sum()))
+    m2.metric("2025 actual sales", f"${act25['total_sales'].sum():,.0f}")
+    m3.metric("Effect of your weather choice", f"${sc['forecast_total_sales'].sum() - ty['forecast_total_sales'].sum():+,.0f}",
+              delta_text(sc["forecast_total_sales"].sum(), ty["forecast_total_sales"].sum()).replace(
+                  "vs a year earlier", "vs typical weather") if ty["forecast_total_sales"].sum() else None)
+    st.caption("The sliders start at 'typical' weather: each 2026 date gets the average high and "
+               "rainfall for that time of year in 2022 to 2025. Move them to see a hotter, cooler, "
+               "wetter or drier year. The stores come from the sidebar; the date range does not apply here.")
+
+    # ----- Weekly chart: 2025 actual vs 2026 forecast -----
+    a = act25.assign(week=week_start(act25["date"]) + pd.Timedelta(days=364))
+    f = sc.assign(week=week_start(sc["date"]))
+    weekly = pd.DataFrame({
+        "2025 actual": a.groupby("week")["total_sales"].sum(),
+        "2026 forecast": f.groupby("week")["forecast_total_sales"].sum(),
+    }).dropna(how="all")
+
+    st.subheader("Weekly sales: 2025 actual and 2026 forecast")
+    st.line_chart(weekly, x_label="Week starting (Monday), shown on 2026 dates",
+                  y_label="Sales per week ($)")
+    st.caption("Each point is one week of sales for the stores you chose, with 2025 lined up on the "
+               "same weekday as 2026. Where the lines differ, 2026 is expected to do better or "
+               "worse than 2025. The first and last weeks are partial, and a store's closed "
+               "days count as zero.")
+
+    table = weekly.copy()
+    table["Change (%)"] = (table["2026 forecast"] / table["2025 actual"] - 1) * 100
+    table.index = table.index.strftime("%Y-%m-%d")
+    table.index.name = "Week starting"
+    with st.expander("Show the weekly numbers"):
+        st.dataframe(table.round({"2025 actual": 0, "2026 forecast": 0, "Change (%)": 1}))
+        st.caption("2025 weeks with missing sales records are slightly understated.")
+
+    # ----- Model fit -----
+    st.subheader("How well does the model fit the history?")
+    fit_table = pd.DataFrame({
+        "R-squared": {store_names[s]: round(m["r2"], 2) for s, m in models.items()},
+        "Days used to fit": {store_names[s]: m["n"] for s, m in models.items()},
+    })
+    st.dataframe(fit_table)
+    st.caption("R-squared is the share of the day-to-day ups and downs in sales (on a log scale) "
+               "that the model explains: 0.95 means 95%. Brock and Niagara Falls fit best, and "
+               "Downtown is lowest because its trend shifted during 2025. Tested on 2025, the "
+               "forecast's average weekly error was about 9%, against about 11% for copying "
+               "last year.")
+    st.caption("Niagara Falls is fitted on 2025 only, since 2024 was its opening ramp-up, so its "
+               "holiday, festival and promotion effects rest on few days and are less certain.")
+
+    # ----- Price increase -----
+    st.subheader("How the 3% price increase is handled")
+    st.write("The model is fitted on past sales and holds 2026 at each store's 2025 level, so it "
+             "contains neither 2026 prices nor extrapolated growth. The 3% increase is then "
+             "applied once, as a multiplier on forecasts from 1 April 2026, so it is not counted twice.")
+
+for tab in tabs[6:]:
     with tab:
         st.info("This page is coming next.")
