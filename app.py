@@ -4,7 +4,7 @@ from datetime import date
 import pandas as pd
 import streamlit as st
 
-from grind_data import load_sales, load_stores
+from grind_data import load_sales, load_stores, open_days
 
 st.set_page_config(page_title="Gull & Grind Sales Dashboard", layout="wide")
 
@@ -62,6 +62,37 @@ def trend_table(df, start, end, measure, freq, name_map):
     # min_count=1: a period with no data at all (e.g. Niagara Falls before it opened) stays blank
     wide = wide.resample(freq).sum(min_count=1)
     return wide.rename(columns=name_map)
+
+WEEKDAYS = ["Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday"]
+MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"]
+SESSIONS = {"classes": "Classes", "exams": "Exams", "reading_week": "Reading week",
+            "summer_session": "Summer session", "break": "Break"}
+GROUPINGS = ["Day of week", "Month", "Holiday", "Festival", "Brock session"]
+
+
+def pattern_table(df, start, end, measure, group, name_map):
+    """Average per OPEN day for each group, one column per store (plus the day counts)."""
+    p = open_days(df)    # open days with recorded sales only: closed days are not slow days
+    p = p[(p["date"] >= start) & (p["date"] <= end) & p[measure].notna()].copy()
+
+    if group == "Day of week":
+        p["g"], order = p["weekday"], WEEKDAYS
+    elif group == "Month":
+        p["g"], order = p["month"].map(lambda m: MONTHS[m - 1]), MONTHS
+    elif group == "Holiday":
+        p["g"] = p["holiday"].replace("None", "Ordinary day")
+        order = ["Ordinary day"] + sorted(set(p["g"]) - {"Ordinary day"})
+    elif group == "Festival":
+        p["g"] = p["event"].replace("None", "No festival")
+        order = ["No festival"] + sorted(set(p["g"]) - {"No festival"})
+    else:  # Brock session
+        p["g"], order = p["brock_session"].map(SESSIONS), list(SESSIONS.values())
+
+    avg = p.pivot_table(index="g", columns="store_id", values=measure, aggfunc="mean")
+    days = p.pivot_table(index="g", columns="store_id", values=measure, aggfunc="count")
+    order = [g for g in order if g in avg.index]       # keep only groups that exist
+    return (avg.reindex(order).rename(columns=name_map),
+            days.reindex(order).rename(columns=name_map), order)
 
 sales = get_sales()
 stores = get_stores()
@@ -141,6 +172,31 @@ with tabs[1]:
         st.info("Downtown St. Catharines was closed from 13 to 26 February 2023, "
                 "so its line drops to zero there.")
 
-for tab in tabs[2:]:
+with tabs[2]:
+    st.subheader("When are we busy and when are we quiet?")
+    group = st.selectbox("Compare the average open day by", GROUPINGS, key="pattern_group")
+
+    avg, days, order = pattern_table(view, start, end, measure, group, store_names)
+    if avg.empty:
+        st.info("No open days with recorded sales in this date range for the stores you chose.")
+    else:
+        y_text = f"Average {measure_label.lower()} per open day"
+        st.subheader(f"{y_text}, by {group.lower()}")
+        chart_data = avg.copy()
+        chart_data.index = pd.CategoricalIndex(chart_data.index, categories=order, ordered=True)
+        st.bar_chart(chart_data, x_label=group, y_label=y_text[0].upper() + y_text[1:],
+                     stack=False)
+        st.caption("Each bar is the average for one kind of open day; taller bars mean busier days. "
+                   "Closed days are left out.")
+        if group == "Brock session":
+            st.caption("Brock's academic calendar should matter mostly for the Brock store; "
+                       "the other stores are shown for comparison.")
+        if group == "Holiday":
+            st.caption("A store with no bar for a holiday was closed that day.")
+        with st.expander("How many open days sit behind each bar?"):
+            st.dataframe(days.fillna(0).astype(int))
+            st.caption("Bars based on only a few days are less reliable.")
+
+for tab in tabs[3:]:
     with tab:
         st.info("This page is coming next.")
