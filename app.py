@@ -441,6 +441,59 @@ with tabs[5]:
              "contains neither 2026 prices nor extrapolated growth. The 3% increase is then "
              "applied once, as a multiplier on forecasts from 1 April 2026, so it is not counted twice.")
 
-for tab in tabs[6:]:
-    with tab:
-        st.info("This page is coming next.")
+with tabs[6]:
+    st.subheader("About the data")
+    st.write("Gull & Grind's daily sales for five stores, 2022 to 2025, plus the 2026 calendar. ")
+
+    # ----- Closed days -----
+    st.subheader("Closed days")
+    closed = (sales.groupby("store_id")
+              .agg(**{"Days on record": ("date", "size"),
+                      "Days closed": ("is_open", lambda s: int((~s).sum()))}))
+    closed["Share of days closed (%)"] = (closed["Days closed"] / closed["Days on record"] * 100).round(1)
+    st.dataframe(closed.rename(index=store_names))
+    st.caption(f"{int(closed['Days closed'].sum()):,} store-days were closed. "
+               "Closed days are recorded as zero sales, customers and staff hours.")
+    st.markdown(
+        "- **Port Dalhousie** is seasonal and closes from November to March.\n"
+        "- **Brock University Campus** is closed every weekend, plus holidays and a winter break "
+        "from about 22 December to 2 January.\n"
+        "- **Downtown St. Catharines** was closed for 14 days, 13 to 26 February 2023, which was "
+        "not a holiday. The other closures at Downtown, Niagara-on-the-Lake and Niagara Falls "
+        "are Christmas Day and New Year's Day.\n"
+        "- **Niagara Falls** opened on 17 May 2024, so it has no records before then.")
+    st.write("**What I did:** closed days stay as zeros in weekly and monthly totals, so totals "
+             "are right. They are left out of every average, ratio and the forecast model, because "
+             "a closed day is not a slow day.")
+
+    # ----- Missing values -----
+    st.subheader("Missing values")
+    miss_sales = sales[sales["total_sales"].isna()]
+    miss_temp = sales[sales["temp_high_c"].isna()]
+    st.markdown(
+        f"- **Sales and customers:** {len(miss_sales)} open days have no customer count or sales "
+        "of any kind (they are listed below). Staff hours are recorded.\n"
+        f"- **Daily high temperature:** missing on {miss_temp['date'].nunique()} dates "
+        f"({len(miss_temp)} store-days). Weather is one regional series, so every store is "
+        "missing on those dates.\n"
+        "- **Holiday and festival:** blank simply means there was no holiday or festival that day. "
+        "This is not missing data.")
+    with st.expander("Show the days with missing sales"):
+        listing = pd.DataFrame({"Date": miss_sales["date"].dt.strftime("%Y-%m-%d"),
+                                "Store": miss_sales["store_id"].map(store_names)})
+        st.dataframe(listing.reset_index(drop=True))
+    st.write("**What I did:** nothing was filled in or guessed. A missing value is never treated "
+             "as zero. The eight days with missing sales are left out of averages, ratios and the "
+             "forecast model, so weekly and monthly totals for those weeks are slightly low. The "
+             "dates with no temperature are left out of the weather charts and the model, but "
+             "they still count in sales totals and averages.")
+
+    # ----- Modelling choices -----
+    st.subheader("Choices behind the forecast")
+    st.markdown(
+        "- **Niagara Falls** is fitted on 2025 only. 2024 was its opening ramp-up, but it still "
+        "appears in the history pages.\n"
+        "- **Prices:** I assumed no price changes in the history. Sales per customer did rise "
+        "each year at the established stores, so some of the past growth may be price-related. "
+        "The only price change modelled is the 3% increase on 1 April 2026.\n"
+        "- **Typical weather** for a 2026 date is the average for that calendar date in 2022 to 2025.")
